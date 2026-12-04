@@ -1,0 +1,59 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Deliverable-only Read-Only IAM Policy and Role (cannot be deployed in AWS Academy sandbox)
+
+Parameters:
+  TrustedAccountId:
+    Type: String
+    Default: '123456789012'
+    Description: AWS Account ID permitted to assume this auditor role
+
+Resources:
+  ReadOnlyAuditorPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: KVStoreReadOnlyAuditorPolicy
+      Description: Grants strictly read-only visibility across EC2, S3, CloudFormation, and CloudWatch
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowReadOnlyDescribeAndGet
+            Effect: Allow
+            Action:
+              - 'ec2:Describe*'
+              - 's3:Get*'
+              - 's3:List*'
+              - 'cloudformation:Describe*'
+              - 'cloudformation:List*'
+              - 'cloudwatch:Get*'
+              - 'cloudwatch:List*'
+            Resource: '*'
+          - Sid: ExplicitDenyMutations
+            Effect: Deny
+            Action:
+              - 'ec2:RunInstances'
+              - 'ec2:TerminateInstances'
+              - 's3:PutObject'
+              - 's3:DeleteObject'
+              - 'cloudformation:CreateStack'
+              - 'cloudformation:DeleteStack'
+            Resource: '*'
+
+  ReadOnlyAuditorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: KVStoreReadOnlyAuditorRole
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:aws:iam::${TrustedAccountId}:root'
+            Action: 'sts:AssumeRole'
+      ManagedPolicyArns:
+        - !Ref ReadOnlyAuditorPolicy
+
+Outputs:
+  PolicyArn:
+    Value: !Ref ReadOnlyAuditorPolicy
+  RoleArn:
+    Value: !GetAtt ReadOnlyAuditorRole.Arn
