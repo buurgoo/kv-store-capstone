@@ -1,10 +1,14 @@
+import os
+import asyncio
 import httpx
 from typing import Dict, Optional
 from fastapi import FastAPI, HTTPException, Response
 from pydantic import BaseModel
 from src.coordinator.ring import ConsistentHashRing
 
-app = FastAPI(title="KV Store Coordinator (Milestone 2)")
+READ_QUORUM = int(os.getenv("READ_QUORUM", "2"))  # R = 2 (with W = 2, N = 3 -> R + W = 4 > 3)
+
+app = FastAPI(title="KV Store Coordinator (Milestone 3 - Replicated)")
 ring = ConsistentHashRing(vnodes_per_shard=128)
 tables: Dict[str, dict] = {}
 client = httpx.AsyncClient(timeout=5.0)
@@ -16,8 +20,10 @@ class TableCreateRequest(BaseModel):
     sort_key: Optional[str] = None
 
 
-class ShardRegisterRequest(BaseModel):
+class ReplicaRegisterRequest(BaseModel):
     shard_id: str
+    node_id: str
+    role: str
     address: str
 
 
@@ -26,23 +32,46 @@ class RecordCreateRequest(BaseModel):
     value: str
 
 
-def resolve_target(table_name: str, key: str) -> str:
+def resolve_shard_id(table_name: str, key: str) -> str:
     if table_name not in tables:
         raise HTTPException(status_code=404, detail=f"Table '{table_name}' does not exist")
-    target = ring.get_shard(f"{table_name}:{key}")
-    if not target:
-        raise HTTPException(status_code=503, detail="No active shards registered in ring")
-    return target[1]
+    shard_id = ring.get_shard_id(f"{table_name}:{key}")
+    if not shard_id:
+        raise HTTPException(status_code=503, detail="No active shards registered")
+    return shard_id
+
+
+async def quorum_read(shard_id: str, table_name: str, key: str) -> dict:
+    replicas = ring.sample_read_replicas(shard_id, READ_QUORUM)
+    if len(replicas) < READ_QUORUM:
+        raise HTTPException(status_code=503, detail="Insufficient replicas for read quorum")
+
+    responses = await asyncio.gather(
+        *[client.get(f"{addr}/internal/kv/{table_name}/{key}") for _, addr in replicas],
+        return_exceptions=True,
+    )
+    valid = [r.json() for r in responses if not isinstance(r, Exception) and r.status_code == 200]
+    if len(valid) < READ_QUORUM:
+        raise HTTPException(status_code=503, detail=f"Read quorum failed: {len(valid)}/{READ_QUORUM}")
+
+    # Pick highest monotonic version across the R queried replicas
+    newest = max(valid, key=lambda item: item.get("version", 0))
+    return newest
 
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "active_shards": ring.list_shards(), "tables": list(tables.keys())}
+    return {
+        "status": "ok",
+        "quorum": {"N": 3, "W": 2, "R": READ_QUORUM},
+        "shards": ring.list_shards(),
+        "tables": list(tables.keys()),
+    }
 
 
 @app.post("/cluster/shards/register")
-def register_shard(req: ShardRegisterRequest):
-    ring.add_shard(req.shard_id, req.address)
+def register_shard(req: ReplicaRegisterRequest):
+    ring.register_replica(req.shard_id, req.node_id, req.role, req.address)
     return {"status": "registered", "shards": ring.list_shards()}
 
 
@@ -56,9 +85,12 @@ def create_table(req: TableCreateRequest):
 
 @app.post("/tables/{table_name}/items")
 async def create_item(table_name: str, req: RecordCreateRequest):
-    shard_url = resolve_target(table_name, req.key)
+    shard_id = resolve_shard_id(table_name, req.key)
+    leader_url = ring.get_leader(shard_id)
+    if not leader_url:
+        raise HTTPException(status_code=503, detail=f"No leader available for {shard_id}")
     resp = await client.put(
-        f"{shard_url}/internal/kv/{table_name}/{req.key}",
+        f"{leader_url}/internal/kv/{table_name}/{req.key}",
         json={"value": req.value},
     )
     if resp.status_code >= 400:
@@ -68,26 +100,36 @@ async def create_item(table_name: str, req: RecordCreateRequest):
 
 @app.get("/tables/{table_name}/items/{key}")
 async def read_item(table_name: str, key: str):
-    shard_url = resolve_target(table_name, key)
-    resp = await client.get(f"{shard_url}/internal/kv/{table_name}/{key}")
-    if resp.status_code >= 400:
-        raise HTTPException(status_code=resp.status_code, detail="Item not found")
-    return resp.json()
+    shard_id = resolve_shard_id(table_name, key)
+    newest = await quorum_read(shard_id, table_name, key)
+    if not newest.get("found"):
+        raise HTTPException(status_code=404, detail="Item not found")
+    return {
+        "shard_id": shard_id,
+        "served_by": newest.get("node_id"),
+        "version": newest.get("version"),
+        "table": table_name,
+        "key": key,
+        "value": newest.get("value"),
+    }
 
 
 @app.head("/tables/{table_name}/items/{key}")
 async def exists_item(table_name: str, key: str):
-    shard_url = resolve_target(table_name, key)
-    resp = await client.head(f"{shard_url}/internal/kv/{table_name}/{key}")
-    if resp.status_code == 200:
-        return Response(status_code=200)
-    raise HTTPException(status_code=404, detail="Item not found")
+    shard_id = resolve_shard_id(table_name, key)
+    newest = await quorum_read(shard_id, table_name, key)
+    if not newest.get("found"):
+        raise HTTPException(status_code=404, detail="Item not found")
+    return Response(status_code=200)
 
 
 @app.delete("/tables/{table_name}/items/{key}")
 async def delete_item(table_name: str, key: str):
-    shard_url = resolve_target(table_name, key)
-    resp = await client.delete(f"{shard_url}/internal/kv/{table_name}/{key}")
+    shard_id = resolve_shard_id(table_name, key)
+    leader_url = ring.get_leader(shard_id)
+    if not leader_url:
+        raise HTTPException(status_code=503, detail=f"No leader available for {shard_id}")
+    resp = await client.delete(f"{leader_url}/internal/kv/{table_name}/{key}")
     if resp.status_code >= 400:
-        raise HTTPException(status_code=resp.status_code, detail="Item not found")
+        raise HTTPException(status_code=resp.status_code, detail=resp.text)
     return resp.json()
