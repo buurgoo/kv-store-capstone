@@ -30,7 +30,7 @@ def evaluate_cluster():
 
     # 2. Check Coordinator p99 latency against 50ms SLO
     p99_res = prom_query(
-        'histogram_quantile(0.99, sum by (le) (rate(kv_http_request_duration_seconds_bucket{service="coordinator"}[1m])))'
+        'histogram_quantile(0.99, sum by (le) (rate(kv_http_request_duration_seconds_bucket{service="coordinator",endpoint=~"/tables.*"}[1m])))'
     )
     p99_val = float(p99_res[0]["value"][1]) if p99_res and p99_res[0]["value"][1] != "NaN" else 0.0
 
