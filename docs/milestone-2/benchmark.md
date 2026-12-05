@@ -18,10 +18,10 @@ All four required operations (`CREATE`, `READ`, `EXISTS` via HTTP `HEAD` returni
 | :--- | :--- |
 | **Workload** | YCSB Workload A (50% READ / 50% UPDATE) |
 | **Dataset / Operations** | 500 records / 2,000 operations |
-| **Throughput** | **450.70 ops/sec** |
-| **p50 Latency** | **2.20 ms** |
-| **p95 Latency** | **2.49 ms** |
-| **p99 Latency** | **2.75 ms** |
+| **Throughput**           | **450.70 ops/sec** |
+| **p50 Latency**          | **2.20 ms** |
+| **p95 Latency**          | **2.49 ms** |
+| **p99 Latency**          | **2.75 ms** |
 
 ## 4. Bottleneck Analysis
 1. **Synchronous SQLite Commits:** Every `CREATE`/`UPDATE` executes a blocking `sqlite3` `COMMIT` on the shard's main FastAPI threadpool, bounding single-client throughput at ~451 ops/sec.
