@@ -1,0 +1,134 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Milestone 2 - Coordinator and 2 Shards Layered App Stack
+
+Parameters:
+  NetworkStackName:
+    Type: String
+    Default: kv-store-network
+  InstanceType:
+    Type: String
+    Default: t3.micro
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  AppPackageS3Bucket:
+    Type: String
+    Description: S3 bucket holding packaged src.zip (uploaded by CI/CD)
+  AppPackageS3Key:
+    Type: String
+    Default: releases/kv-store-m2.zip
+
+Resources:
+  CoordinatorSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow public HTTP API traffic to Coordinator
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8000
+          ToPort: 8000
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: kv-store-coordinator-sg
+
+  ShardSG:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow internal KV traffic ONLY from Coordinator
+      VpcId:
+        Fn::ImportValue: !Sub '${NetworkStackName}-VpcId'
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8001
+          ToPort: 8001
+          SourceSecurityGroupId: !Ref CoordinatorSG
+      Tags:
+        - Key: Name
+          Value: kv-store-shard-sg
+
+  CoordinatorInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref LatestAmiId
+      IamInstanceProfile: EMR_EC2_DefaultRole
+      SubnetId: !Select [0, !Split [',', {'Fn::ImportValue': !Sub '${NetworkStackName}-PublicSubnets'}]]
+      SecurityGroupIds:
+        - !Ref CoordinatorSG
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          dnf install -y python3-pip unzip
+          mkdir -p /opt/kv-store && cd /opt/kv-store
+          aws s3 cp s3://${AppPackageS3Bucket}/${AppPackageS3Key} app.zip
+          unzip -o app.zip
+          pip3 install -r requirements.txt
+          nohup uvicorn src.coordinator.app:app --host 0.0.0.0 --port 8000 > /var/log/coordinator.log 2>&1 &
+      Tags:
+        - Key: Name
+          Value: kv-store-coordinator
+
+  Shard1Instance:
+    Type: AWS::EC2::Instance
+    DependsOn: CoordinatorInstance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref LatestAmiId
+      IamInstanceProfile: EMR_EC2_DefaultRole
+      SubnetId: !Select [0, !Split [',', {'Fn::ImportValue': !Sub '${NetworkStackName}-PrivateSubnets'}]]
+      SecurityGroupIds:
+        - !Ref ShardSG
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          dnf install -y python3-pip unzip
+          mkdir -p /opt/kv-store && cd /opt/kv-store
+          aws s3 cp s3://${AppPackageS3Bucket}/${AppPackageS3Key} app.zip
+          unzip -o app.zip
+          pip3 install -r requirements.txt
+          PRIVATE_IP=$(hostname -I | awk '{print $1}')
+          export SHARD_ID=shard-1
+          export SHARD_HOST=$PRIVATE_IP
+          export SHARD_PORT=8001
+          export COORDINATOR_URL=http://${CoordinatorInstance.PrivateIp}:8000
+          nohup uvicorn src.shard.app:app --host 0.0.0.0 --port 8001 > /var/log/shard.log 2>&1 &
+      Tags:
+        - Key: Name
+          Value: kv-store-shard-1
+
+  Shard2Instance:
+    Type: AWS::EC2::Instance
+    DependsOn: CoordinatorInstance
+    Properties:
+      InstanceType: !Ref InstanceType
+      ImageId: !Ref LatestAmiId
+      IamInstanceProfile: EMR_EC2_DefaultRole
+      SubnetId: !Select [1, !Split [',', {'Fn::ImportValue': !Sub '${NetworkStackName}-PrivateSubnets'}]]
+      SecurityGroupIds:
+        - !Ref ShardSG
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          dnf install -y python3-pip unzip
+          mkdir -p /opt/kv-store && cd /opt/kv-store
+          aws s3 cp s3://${AppPackageS3Bucket}/${AppPackageS3Key} app.zip
+          unzip -o app.zip
+          pip3 install -r requirements.txt
+          PRIVATE_IP=$(hostname -I | awk '{print $1}')
+          export SHARD_ID=shard-2
+          export SHARD_HOST=$PRIVATE_IP
+          export SHARD_PORT=8001
+          export COORDINATOR_URL=http://${CoordinatorInstance.PrivateIp}:8000
+          nohup uvicorn src.shard.app:app --host 0.0.0.0 --port 8001 > /var/log/shard.log 2>&1 &
+      Tags:
+        - Key: Name
+          Value: kv-store-shard-2
+
+Outputs:
+  CoordinatorPublicUrl:
+    Value: !Sub 'http://${CoordinatorInstance.PublicIp}:8000'
+  CoordinatorPrivateIp:
+    Value: !GetAtt CoordinatorInstance.PrivateIp

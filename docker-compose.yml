@@ -1,0 +1,28 @@
+services:
+  coordinator:
+    build: .
+    command: uvicorn src.coordinator.app:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+
+  shard-1:
+    build: .
+    command: uvicorn src.shard.app:app --host 0.0.0.0 --port 8001
+    environment:
+      SHARD_ID: shard-1
+      SHARD_HOST: shard-1
+      SHARD_PORT: "8001"
+      COORDINATOR_URL: http://coordinator:8000
+    depends_on:
+      - coordinator
+
+  shard-2:
+    build: .
+    command: uvicorn src.shard.app:app --host 0.0.0.0 --port 8001
+    environment:
+      SHARD_ID: shard-2
+      SHARD_HOST: shard-2
+      SHARD_PORT: "8001"
+      COORDINATOR_URL: http://coordinator:8000
+    depends_on:
+      - coordinator

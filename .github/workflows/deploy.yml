@@ -1,0 +1,53 @@
+﻿name: Build, Test & Deploy KV Store
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test-and-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -r requirements.txt
+      - run: pytest -v
+
+  deploy-aws:
+    needs: test-and-validate
+    runs-on: ubuntu-latest
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+      AWS_DEFAULT_REGION: us-east-1
+      ARTIFACT_BUCKET: kv-store-artifacts-666412007862
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Validate CloudFormation Templates
+        run: |
+          aws cloudformation validate-template --template-body file://infra/network.yaml
+          aws cloudformation validate-template --template-body file://infra/app.yaml
+
+      - name: Package App & Offline Wheels for Private Subnets
+        run: |
+          mkdir -p wheels
+          pip download -r requirements.txt -d wheels/
+          zip -r kv-store-m2.zip src/ requirements.txt wheels/
+
+      - name: Upload Artifact to S3 & Deploy App Stack
+        run: |
+          aws s3 mb s3://$ARTIFACT_BUCKET || true
+          aws s3 cp kv-store-m2.zip s3://$ARTIFACT_BUCKET/releases/kv-store-m2.zip
+          aws cloudformation deploy \
+            --stack-name kv-store-app \
+            --template-file infra/app.yaml \
+            --parameter-overrides AppPackageS3Bucket=$ARTIFACT_BUCKET \
+            --capabilities CAPABILITY_IAM
