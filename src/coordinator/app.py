@@ -111,7 +111,7 @@ async def create_item(table_name: str, req: RecordCreateRequest, request: Reques
     if not leader_url:
         raise HTTPException(status_code=503, detail=f"No leader available for {shard_id}")
 
-    log_event("coordinator", trace_id, "route_write", shard_id=shard_id, table=table_name, key=req.key)
+    log_event("coordinator", trace_id, "route_write", shard_id=shard_id, table=table_name, key=key)
     resp = await client.put(
         f"{leader_url}/internal/kv/{table_name}/{req.key}",
         json={"value": req.value},
@@ -158,7 +158,7 @@ async def delete_item(table_name: str, key: str, request: Request):
     if not leader_url:
         raise HTTPException(status_code=503, detail=f"No leader available for {shard_id}")
 
-    log_event("coordinator", trace_id, "route_delete", shard_id=shard_id, table=table_name, key=req.key)
+    log_event("coordinator", trace_id, "route_delete", shard_id=shard_id, table=table_name, key=key)
     resp = await client.delete(
         f"{leader_url}/internal/kv/{table_name}/{key}",
         headers={"X-Trace-ID": trace_id},

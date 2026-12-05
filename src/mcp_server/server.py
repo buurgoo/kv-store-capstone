@@ -1,12 +1,12 @@
 import os
 import httpx
-from mcp.server.fastmcp import FastMCP
+from mcp.server.mcpserver import MCPServer
 
 COORDINATOR_URL = os.getenv("COORDINATOR_URL", "http://127.0.0.1:8000")
 MCP_API_KEY = os.getenv("MCP_API_KEY", "dev-agent-secret")
 ALLOWED_TABLES = set(os.getenv("ALLOWED_TABLES", "agent_sandbox,agent_notes").split(","))
 
-mcp = FastMCP("KV-Store-MCP-Server")
+mcp = MCPServer("KV-Store-MCP-Server")
 
 
 def authorize_and_validate(api_key: str, table: str) -> None:
@@ -21,7 +21,6 @@ async def kv_create(table: str, key: str, value: str, api_key: str = MCP_API_KEY
     """Create or update a key-value pair in an authorized table."""
     authorize_and_validate(api_key, table)
     async with httpx.AsyncClient(timeout=5.0) as client:
-        # Auto-ensure sandbox table exists
         await client.post(f"{COORDINATOR_URL}/tables", json={"table_name": table, "partition_key": "pk"})
         resp = await client.post(
             f"{COORDINATOR_URL}/tables/{table}/items",
