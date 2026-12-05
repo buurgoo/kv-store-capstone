@@ -1,0 +1,26 @@
+﻿groups:
+  - name: kv_store_alerts
+    rules:
+      - alert: KVNodeDown
+        expr: up == 0
+        for: 10s
+        labels:
+          severity: critical
+        annotations:
+          summary: "KV Store node {{ $labels.instance }} is down"
+
+      - alert: HighP99Latency
+        expr: histogram_quantile(0.99, sum(rate(kv_http_request_duration_seconds_bucket{service="coordinator"}[1m])) by (le)) > 0.1
+        for: 30s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Coordinator p99 latency exceeded 100ms SLO"
+
+      - alert: HighReplicationLag
+        expr: kv_replication_lag_offsets > 5
+        for: 15s
+        labels:
+          severity: warning
+        annotations:
+          summary: "Replica {{ $labels.node_id }} lag exceeded threshold"

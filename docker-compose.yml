@@ -1,4 +1,4 @@
-services:
+﻿services:
   coordinator:
     build: .
     command: uvicorn src.coordinator.app:app --host 0.0.0.0 --port 8000
@@ -84,3 +84,21 @@ services:
       LEADER_URL: http://shard-2-leader:8001
       COORDINATOR_URL: http://coordinator:8000
     depends_on: [shard-2-leader]
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+    depends_on: [coordinator]
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    depends_on: [prometheus]
