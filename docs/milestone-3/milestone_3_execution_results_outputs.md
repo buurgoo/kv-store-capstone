@@ -71,6 +71,9 @@ Workload A Throughput: 48.20 ops/sec
 Latency (ms) -> p50: 4.03 | p95: 41.75 | p99: 78.90
 ```
 
+
+
+
 ### Summary Comparison vs. Milestone 2 Baseline
 
 | Metric | Milestone 2 (2 Single-Node Shards) | Milestone 3 (6 Replicated Nodes, $N=3, W=2, R=2$) | Difference |
@@ -80,6 +83,11 @@ Latency (ms) -> p50: 4.03 | p95: 41.75 | p99: 78.90
 | **p50 Latency** | `2.20 ms`       | `4.03 ms`       | `+1.83 ms`                 |
 | **p95 Latency** | `2.47 ms`       | `41.75 ms`      | `+39.28 ms`                |
 | **p99 Latency** | `2.72 ms`       | `78.90 ms`      | `+76.18 ms`                |
+
+
+
+
+
 
 ### Key Takeaways from Results
 * **Fault Tolerance Proven:** The cluster tolerated a replica node outage (`shard-1-follower-1`) without write downtime or stale reads, and recovered missing state via incremental log replay.

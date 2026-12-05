@@ -19,6 +19,7 @@ LEADER_URL = os.getenv("LEADER_URL", "")
 COORDINATOR_URL = os.getenv("COORDINATOR_URL", "http://127.0.0.1:8000")
 WRITE_QUORUM = int(os.getenv("WRITE_QUORUM", "2"))
 DB_PATH = os.getenv("DB_PATH", f"/tmp/{NODE_ID}.db")
+APP_VERSION = os.getenv("APP_VERSION", "v5.0.0-m5")
 
 followers: Dict[str, str] = {}
 write_lock = asyncio.Lock()
@@ -80,7 +81,6 @@ def apply_lww_entry(offset: int, op: str, table_name: str, pk: str, value: Optio
         (table_name, pk),
     ).fetchone()
 
-    # Last-Write-Wins (LWW): apply only if incoming timestamp_us is newer (or equal with higher offset)
     should_apply = (
         existing is None
         or timestamp_us > existing["timestamp_us"]
@@ -124,8 +124,12 @@ async def register_and_heartbeat():
                     data = res.json()
                     for entry in data["entries"]:
                         apply_lww_entry(
-                            entry["offset"], entry["op"], entry["table_name"],
-                            entry["pk"], entry["value"], entry["timestamp_us"]
+                            entry["offset"],
+                            entry["op"],
+                            entry["table_name"],
+                            entry["pk"],
+                            entry["value"],
+                            entry["timestamp_us"],
                         )
                     REPLICATION_LAG.labels(shard_id=SHARD_ID, node_id=NODE_ID).set(
                         max(0, data.get("leader_offset", since) - since)
@@ -181,7 +185,24 @@ def health():
     conn = get_conn()
     last_off = conn.execute("SELECT v FROM meta WHERE k = 'last_offset'").fetchone()["v"]
     conn.close()
-    return {"status": "ok", "shard_id": SHARD_ID, "node_id": NODE_ID, "role": ROLE, "last_offset": last_off}
+    return {
+        "status": "ok",
+        "shard_id": SHARD_ID,
+        "node_id": NODE_ID,
+        "role": ROLE,
+        "last_offset": last_off,
+    }
+
+
+@app.get("/version")
+def version():
+    return {
+        "service": "kv-shard",
+        "version": APP_VERSION,
+        "shard_id": SHARD_ID,
+        "node_id": NODE_ID,
+        "role": ROLE,
+    }
 
 
 @app.post("/internal/followers/register")
@@ -200,6 +221,16 @@ def read_log(from_offset: int = 0):
     leader_off = conn.execute("SELECT v FROM meta WHERE k = 'last_offset'").fetchone()["v"]
     conn.close()
     return {"leader_offset": leader_off, "entries": [dict(r) for r in rows]}
+
+
+@app.get("/internal/keys")
+def list_local_keys():
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT table_name, pk, value, version, timestamp_us FROM kv_records WHERE deleted = 0"
+    ).fetchall()
+    conn.close()
+    return {"shard_id": SHARD_ID, "items": [dict(r) for r in rows]}
 
 
 @app.post("/internal/replicate")
@@ -224,8 +255,12 @@ async def commit_write(op: str, table: str, key: str, value: Optional[str], ts_u
         apply_lww_entry(offset, op, table, key, value, ts_us)
         acks = 1
         payload = {
-            "offset": offset, "op": op, "table_name": table,
-            "pk": key, "value": value, "timestamp_us": ts_us,
+            "offset": offset,
+            "op": op,
+            "table_name": table,
+            "pk": key,
+            "value": value,
+            "timestamp_us": ts_us,
         }
         if followers:
             results = await asyncio.gather(
@@ -246,16 +281,16 @@ async def commit_write(op: str, table: str, key: str, value: Optional[str], ts_u
 async def put_item(table: str, key: str, body: PutRequest, request: Request):
     ts_us = body.timestamp_us or now_us()
     trace_id = getattr(request.state, "trace_id", "none")
-    version = await commit_write("PUT", table, key, body.value, ts_us, trace_id)
-    return {"status": "created", "shard_id": SHARD_ID, "version": version, "timestamp_us": ts_us}
+    version_num = await commit_write("PUT", table, key, body.value, ts_us, trace_id)
+    return {"status": "created", "shard_id": SHARD_ID, "version": version_num, "timestamp_us": ts_us}
 
 
 @app.delete("/internal/kv/{table}/{key}")
 async def delete_item(table: str, key: str, request: Request):
     ts_us = now_us()
     trace_id = getattr(request.state, "trace_id", "none")
-    version = await commit_write("DELETE", table, key, None, ts_us, trace_id)
-    return {"status": "deleted", "shard_id": SHARD_ID, "version": version, "timestamp_us": ts_us}
+    version_num = await commit_write("DELETE", table, key, None, ts_us, trace_id)
+    return {"status": "deleted", "shard_id": SHARD_ID, "version": version_num, "timestamp_us": ts_us}
 
 
 @app.get("/internal/kv/{table}/{key}")

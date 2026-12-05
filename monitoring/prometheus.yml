@@ -1,4 +1,4 @@
-﻿global:
+global:
   scrape_interval: 5s
 
 rule_files:
@@ -15,3 +15,6 @@ scrape_configs:
           - 'shard-2-leader:8001'
           - 'shard-2-follower-1:8001'
           - 'shard-2-follower-2:8001'
+          - 'shard-3-leader:8001'
+          - 'shard-3-follower-1:8001'
+          - 'shard-3-follower-2:8001'

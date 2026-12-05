@@ -1,4 +1,5 @@
 import os
+import time
 import asyncio
 import httpx
 from typing import Dict, Optional
@@ -8,14 +9,16 @@ from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
 from src.coordinator.ring import ConsistentHashRing
 from src.common.observability import install_observability, log_event
 
-READ_QUORUM = int(os.getenv("READ_QUORUM", "2"))  # R = 2 (with W = 2, N = 3 -> R + W = 4 > 3)
+READ_QUORUM = int(os.getenv("READ_QUORUM", "2"))
+APP_VERSION = os.getenv("APP_VERSION", "v5.0.0-m5")
 
-app = FastAPI(title="KV Store Coordinator (Milestone 4 - Observable & LWW)")
+app = FastAPI(title="KV Store Coordinator (Milestone 5 - Autoscaling & Rebalancing)")
 install_observability(app, "coordinator")
 
 ring = ConsistentHashRing(vnodes_per_shard=128)
 tables: Dict[str, dict] = {}
 client = httpx.AsyncClient(timeout=5.0)
+rebalance_status = {"state": "idle", "migrated_keys": 0, "last_run": None}
 
 
 class TableCreateRequest(BaseModel):
@@ -68,8 +71,32 @@ async def quorum_read(shard_id: str, table_name: str, key: str, trace_id: str) -
     if len(valid) < READ_QUORUM:
         raise HTTPException(status_code=503, detail=f"Read quorum failed: {len(valid)}/{READ_QUORUM}")
 
-    # Last-Write-Wins (LWW): pick newest timestamp_us, breaking ties with monotonic log version
     newest = max(valid, key=lambda item: (item.get("timestamp_us", 0), item.get("version", 0)))
+
+    # Fallback read across peer shards if key hasn't finished background migration after scale-out
+    if not newest.get("found") and len(ring.list_shards()) > 1:
+        for peer_shard_id in ring.list_shards().keys():
+            if peer_shard_id == shard_id:
+                continue
+            peer_replicas = ring.sample_read_replicas(peer_shard_id, READ_QUORUM)
+            if len(peer_replicas) < READ_QUORUM:
+                continue
+            peer_res = await asyncio.gather(
+                *[
+                    client.get(
+                        f"{addr}/internal/kv/{table_name}/{key}",
+                        headers={"X-Trace-ID": trace_id},
+                    )
+                    for _, addr in peer_replicas
+                ],
+                return_exceptions=True,
+            )
+            peer_valid = [r.json() for r in peer_res if not isinstance(r, Exception) and r.status_code == 200]
+            if peer_valid:
+                candidate = max(peer_valid, key=lambda item: (item.get("timestamp_us", 0), item.get("version", 0)))
+                if candidate.get("found"):
+                    return candidate
+
     return newest
 
 
@@ -84,8 +111,19 @@ def health():
         "status": "ok",
         "quorum": {"N": 3, "W": 2, "R": READ_QUORUM},
         "conflict_resolution": "LWW (timestamp_us)",
+        "rebalance": rebalance_status,
         "shards": ring.list_shards(),
         "tables": list(tables.keys()),
+    }
+
+
+@app.get("/version")
+def version():
+    return {
+        "service": "kv-coordinator",
+        "version": APP_VERSION,
+        "git_sha": os.getenv("GIT_SHA", "local-dev"),
+        "quorum": {"N": 3, "W": 2, "R": READ_QUORUM},
     }
 
 
@@ -93,6 +131,58 @@ def health():
 def register_shard(req: ReplicaRegisterRequest):
     ring.register_replica(req.shard_id, req.node_id, req.role, req.address)
     return {"status": "registered", "shards": ring.list_shards()}
+
+
+async def run_background_rebalance(trace_id: str):
+    rebalance_status["state"] = "running"
+    rebalance_status["migrated_keys"] = 0
+    shards_snapshot = ring.list_shards()
+
+    for source_shard_id, meta in shards_snapshot.items():
+        leader_url = meta.get("leader")
+        if not leader_url:
+            continue
+        try:
+            res = await client.get(f"{leader_url}/internal/keys", headers={"X-Trace-ID": trace_id})
+            if res.status_code != 200:
+                continue
+            for item in res.json().get("items", []):
+                t_name, pk, val = item["table_name"], item["pk"], item["value"]
+                ts_us = item["timestamp_us"]
+                target_shard_id = ring.get_shard_id(f"{t_name}:{pk}")
+                if target_shard_id and target_shard_id != source_shard_id:
+                    target_leader = ring.get_leader(target_shard_id)
+                    if not target_leader:
+                        continue
+                    put_res = await client.put(
+                        f"{target_leader}/internal/kv/{t_name}/{pk}",
+                        json={"value": val, "timestamp_us": ts_us},
+                        headers={"X-Trace-ID": trace_id},
+                    )
+                    if put_res.status_code == 200:
+                        await client.delete(
+                            f"{leader_url}/internal/kv/{t_name}/{pk}",
+                            headers={"X-Trace-ID": trace_id},
+                        )
+                        rebalance_status["migrated_keys"] += 1
+        except Exception as exc:
+            log_event("coordinator", trace_id, "rebalance_error", shard=source_shard_id, error=str(exc))
+
+    rebalance_status["state"] = "completed"
+    rebalance_status["last_run"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    log_event("coordinator", trace_id, "rebalance_completed", migrated=rebalance_status["migrated_keys"])
+
+
+@app.post("/cluster/rebalance")
+async def trigger_rebalance(request: Request):
+    trace_id = get_trace_id(request)
+    asyncio.create_task(run_background_rebalance(trace_id))
+    return {"status": "started", "rebalance": rebalance_status}
+
+
+@app.get("/cluster/rebalance/status")
+def get_rebalance_status():
+    return rebalance_status
 
 
 @app.post("/tables")
@@ -111,7 +201,7 @@ async def create_item(table_name: str, req: RecordCreateRequest, request: Reques
     if not leader_url:
         raise HTTPException(status_code=503, detail=f"No leader available for {shard_id}")
 
-    log_event("coordinator", trace_id, "route_write", shard_id=shard_id, table=table_name, key=key)
+    log_event("coordinator", trace_id, "route_write", shard_id=shard_id, table=table_name, key=req.key)
     resp = await client.put(
         f"{leader_url}/internal/kv/{table_name}/{req.key}",
         json={"value": req.value},
@@ -130,7 +220,7 @@ async def read_item(table_name: str, key: str, request: Request):
     if not newest.get("found"):
         raise HTTPException(status_code=404, detail="Item not found")
     return {
-        "shard_id": shard_id,
+        "shard_id": newest.get("shard_id", shard_id),
         "served_by": newest.get("node_id"),
         "version": newest.get("version"),
         "timestamp_us": newest.get("timestamp_us"),
